@@ -20,30 +20,30 @@
 namespace dmabuf_buffer_backend_demo {
 
 DemoPubNode::DemoPubNode(const rclcpp::NodeOptions &options)
-    : Node("DemoPubNode", options) {
+: Node("DemoPubNode", options) {
 
-        pub_ = this->create_publisher<dmabuf_buffer_backend_demo_msgs::msg::Demo>("/dma_demo", 10);
+  pub_ = this->create_publisher<dmabuf_buffer_backend_demo_msgs::msg::Demo>("/dma_demo", 10);
 
-        timer_ = this->create_wall_timer(std::chrono::seconds(1), [this](){
+  timer_ = this->create_wall_timer(std::chrono::seconds(1), [this](){
 
-            auto msg = std::make_unique<dmabuf_buffer_backend_demo_msgs::msg::Demo>();
+    auto msg = std::make_unique<dmabuf_buffer_backend_demo_msgs::msg::Demo>();
 
-            auto buf = dmabuf_buffer_backend::DmabufBuffer::alloc(64, "/dev/dma_heap/system");
-            buf->set_destroy_callback([this](auto *){
-                RCLCPP_INFO(get_logger(), "pub release buf");
-            });
+    auto buf = dmabuf_buffer_backend::DmabufBuffer::alloc(64, "/dev/dma_heap/system");
+    buf->set_destroy_callback([this](auto *){
+      RCLCPP_INFO(get_logger(), "pub release buf");
+    });
 
-            auto buffer_impl = std::make_unique<dmabuf_buffer_backend::DmabufBufferImpl<uint8_t>>(buf->fd(), buf->size());
-            msg->data = rosidl::Buffer<uint8_t>(std::move(buffer_impl));
+    auto buffer_impl = std::make_unique<dmabuf_buffer_backend::DmabufBufferImpl<uint8_t>>(buf);
+    msg->data = rosidl::Buffer<uint8_t>(std::move(buffer_impl));
 
-            RCLCPP_INFO(get_logger(), "send a message: %p", static_cast<void *>(msg.get()));
-            pub_->publish(std::move(msg));
+    RCLCPP_INFO(get_logger(), "send a message: %p", static_cast<void *>(msg.get()));
+    pub_->publish(std::move(msg));
 
-            // workaround
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // workaround
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-        });
-    }
+  });
+}
 
 } // namespace dmabuf_buffer_backend_demo
 

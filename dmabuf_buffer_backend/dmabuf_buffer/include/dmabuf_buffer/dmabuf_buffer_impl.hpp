@@ -29,8 +29,9 @@ namespace dmabuf_buffer_backend {
 template <typename T>
 class DmabufBufferImpl : public rosidl::BufferImplBase<T> {
 public:
-  DmabufBufferImpl() : fd_(-1), size_(0) {}
-  explicit DmabufBufferImpl(int fd, size_t size) : fd_(fd), size_(size) {}
+  DmabufBufferImpl() = default;
+  explicit DmabufBufferImpl(std::shared_ptr<DmabufBuffer> dmabuf_buffer)
+  : dmabuf_buffer_(dmabuf_buffer) {}
 
   DmabufBufferImpl(const DmabufBufferImpl &) = delete;
   DmabufBufferImpl &operator=(const DmabufBufferImpl &) = delete;
@@ -45,22 +46,27 @@ public:
 
   /// Get the number of elements in the buffer.
   /// Required by the serialization layer for all backends.
-  size_t size() const override { return size_; };
+  size_t size() const override { return dmabuf_buffer_ ? dmabuf_buffer_->size() : 0; };
 
-  int fd() const { return fd_; }
+  std::shared_ptr<DmabufBuffer> get_dmabuf_buffer() { return dmabuf_buffer_; }
+  const std::shared_ptr<DmabufBuffer> get_dmabuf_buffer() const { return dmabuf_buffer_; }
 
   /// Create a CPU copy of this buffer.
   /// If already on CPU, may return a copy or the same instance.
   /// @return New BufferImplBase instance on CPU
   std::unique_ptr<rosidl::BufferImplBase<T>> to_cpu() const override {
-    RCUTILS_LOG_INFO_NAMED("dmabuf_buffer_backend", "to_cpu");
+    RCUTILS_LOG_DEBUG_NAMED("dmabuf_buffer_backend", "to_cpu");
     auto cpu_impl = std::make_unique<rosidl::CpuBufferImpl<T>>();
 
-    auto dma_buf = std::make_unique<DmabufBuffer>(fd_, size_);
-    dma_buf->set_auto_release(false);
-    cpu_impl->get_storage().resize(size_);
-    if (!dma_buf->read(cpu_impl->get_storage().data(), size_ * sizeof(T))) {
+    if (!dmabuf_buffer_) {
+      RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "dmabuf is null");
+      return cpu_impl;
+    }
+
+    cpu_impl->get_storage().resize(dmabuf_buffer_->size());
+    if (!dmabuf_buffer_->read(cpu_impl->get_storage().data(), dmabuf_buffer_->size())) {
       cpu_impl->get_storage().clear();
+      RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "read dmabuf failed");
     }
 
     return cpu_impl;
@@ -69,33 +75,29 @@ public:
   /// Create a deep copy of this buffer.
   /// @return New BufferImplBase instance with copied data
   std::unique_ptr<rosidl::BufferImplBase<T>> clone() const override {
-    RCUTILS_LOG_INFO_NAMED("dmabuf_buffer_backend", "clone");
+    RCUTILS_LOG_DEBUG_NAMED("dmabuf_buffer_backend", "clone");
 
-    if (fd_ < 0 || size_ == 0) {
+    if (dmabuf_buffer_ == nullptr) {
       return std::make_unique<DmabufBufferImpl<T>>();
     }
 
-    auto clone_buf = DmabufBuffer::alloc(size_, "/dev/dma_heap/system");
+    // TODO: dma heap name hardcode
+    auto clone_buf = DmabufBuffer::alloc(dmabuf_buffer_->size(), "/dev/dma_heap/system");
     if (!clone_buf) {
       RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "alloc new dmabuf failed");
-      return nullptr;
-    }
-    clone_buf->set_auto_release(false);
-
-    auto dma_buf = std::make_unique<DmabufBuffer>(fd_, size_);
-    dma_buf->set_auto_release(false);
-
-    if (!dma_buf->copy(*clone_buf)) {
-      clone_buf->release();
-      return nullptr;
+      return std::make_unique<DmabufBufferImpl<T>>();
     }
 
-    return std::make_unique<DmabufBufferImpl<T>>(clone_buf->fd(), clone_buf->size());
+    if (!dmabuf_buffer_->copy(*clone_buf)) {
+      RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "clone dmabuf failed");
+      return std::make_unique<DmabufBufferImpl<T>>();
+    }
+
+    return std::make_unique<DmabufBufferImpl<T>>(clone_buf);
   }
 
 private:
-  int fd_;
-  size_t size_;
+  std::shared_ptr<DmabufBuffer> dmabuf_buffer_;
 };
 
 } // namespace dmabuf_buffer_backend

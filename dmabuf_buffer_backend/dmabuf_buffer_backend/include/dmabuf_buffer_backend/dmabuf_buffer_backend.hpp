@@ -23,7 +23,7 @@ namespace dmabuf_buffer_backend {
 
 class DmabufBufferBackend : public rosidl::BufferBackend {
 public:
-  DmabufBufferBackend(): compatible_(true) {}
+  DmabufBufferBackend() = default;
   ~DmabufBufferBackend() = default;
 
  /// Get the backend type name
@@ -38,7 +38,8 @@ public:
   /// library handle it needs at runtime (e.g. rosidl_typesupport_fastrtps_cpp),
   /// so the plugin itself stays RMW-agnostic.
   const rosidl_message_type_support_t * get_descriptor_type_support() const override {
-    return rosidl_typesupport_cpp::get_message_type_support_handle<dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor>();
+    return rosidl_typesupport_cpp::get_message_type_support_handle<
+      dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor>();
   }
 
   /// Create an empty descriptor message instance for this backend.
@@ -79,9 +80,6 @@ public:
     const rmw_topic_endpoint_info_t & endpoint_info,
     const std::vector<rmw_topic_endpoint_info_t> & existing_endpoints,
     const std::unordered_map<std::string, std::string> & endpoint_supported_backends) override;
-
-private:
-  bool compatible_;
 };
 
 } // namespace dmabuf_buffer_backend

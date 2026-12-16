@@ -24,11 +24,21 @@
 namespace dmabuf_buffer_backend {
 
 class DmabufBuffer {
-public:
+private:
   DmabufBuffer(int fd, size_t size);
+public:
+  DmabufBuffer(const DmabufBuffer &) = delete;
+  DmabufBuffer &operator=(const DmabufBuffer &) = delete;
+  DmabufBuffer(DmabufBuffer &&) = delete;
+  DmabufBuffer &operator=(DmabufBuffer &&) = delete;
+
   ~DmabufBuffer();
-  static std::shared_ptr<DmabufBuffer> alloc(size_t size,
-                                          const std::string &heap_name);
+
+  /// Allocate a new dmabuf from heap_name
+  static std::shared_ptr<DmabufBuffer> alloc(size_t size, const std::string &heap_name);
+
+  /// Import an existing dmabuf fd by dup()
+  static std::shared_ptr<DmabufBuffer> import(int fd, size_t size);
 
   /// Copy n bytes from the dmabuf into dst address
   bool read(void *dst, size_t n) const;
@@ -42,20 +52,16 @@ public:
   /// address and the buffer size, then end the access and unmap.
   /// fn is not called if map or sync start fails. addr is only valid inside fn
   /// and must not be stored. Use addr + offset for partial access.
-  bool cpu_access(int prot, uint64_t sync_rw,
-                  const std::function<void(void *, size_t)> &fn) const;
+  bool cpu_access(int prot, uint64_t sync_rw, const std::function<void(void *, size_t)> &fn) const;
 
-  bool release();
-  void set_auto_release(bool auto_release);
   void set_destroy_callback(std::function<void(DmabufBuffer *)> cb);
 
   int fd() const { return fd_; }
   size_t size() const { return size_; }
 
 private:
-  int fd_{0};
+  int fd_{-1};
   size_t size_{0};
-  bool auto_release_{true};
   std::function<void(DmabufBuffer *)> destroy_callback_{nullptr};
 };
 

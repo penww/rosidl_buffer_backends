@@ -39,7 +39,8 @@ DmabufBuffer::~DmabufBuffer()
   if (destroy_callback_ != nullptr) {
     destroy_callback_(this);
   }
-  if (auto_release_ && !release()) {
+
+  if (close(fd_) != 0) {
     RCUTILS_LOG_ERROR_NAMED(
       "dmabuf_buffer", "dma buffer release failed, fd: %d, size: %zu", fd_, size_);
   }
@@ -58,14 +59,28 @@ std::shared_ptr<DmabufBuffer> DmabufBuffer::alloc(size_t size, const std::string
   heap_data.fd_flags = O_RDWR | O_CLOEXEC;
 
   if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap_data) != 0) {
-    RCUTILS_LOG_ERROR_NAMED(
-      "dmabuf_buffer", "dma heap alloc failed, len: %llu",
-      static_cast<unsigned long long>(heap_data.len));
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "dma heap alloc failed, len: %llu, %s",
+      static_cast<unsigned long long>(heap_data.len), strerror(errno));
     close(heap_fd);
     return nullptr;
   }
   close(heap_fd);
-  return std::make_shared<DmabufBuffer>(heap_data.fd, heap_data.len);
+  return std::shared_ptr<DmabufBuffer>(new DmabufBuffer(heap_data.fd, heap_data.len));
+}
+
+std::shared_ptr<DmabufBuffer> DmabufBuffer::import(int fd, size_t size) {
+  if (fd < 0 || size == 0) {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "import failed, fd: %d, size: %zu", fd, size);
+    return nullptr;
+  }
+
+  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd == -1) {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "dup fd failed, %s", strerror(errno));
+    return nullptr;
+  }
+
+  return std::shared_ptr<DmabufBuffer>(new DmabufBuffer(dup_fd, size));
 }
 
 static bool sync_ioctl(int fd, uint64_t flags)
@@ -141,16 +156,6 @@ bool DmabufBuffer::copy(DmabufBuffer & dst) const
         });
     });
   return src_succ && dst_succ;
-}
-
-bool DmabufBuffer::release()
-{
-  return close(fd_) == 0;
-}
-
-void DmabufBuffer::set_auto_release(bool auto_release)
-{
-  auto_release_ = auto_release;
 }
 
 void DmabufBuffer::set_destroy_callback(std::function<void(DmabufBuffer *)> cb)

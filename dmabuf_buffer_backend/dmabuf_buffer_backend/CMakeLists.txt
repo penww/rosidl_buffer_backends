@@ -45,8 +45,6 @@ install(
 
 ament_export_targets(${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
-
-# for plugin register
 install(
   FILES dmabuf_buffer_plugin.xml
   DESTINATION share/${PROJECT_NAME}
