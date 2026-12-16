@@ -1,0 +1,7 @@
+<library path="dmabuf_buffer_backend">
+  <class name="dmabuf"
+         type="dmabuf_buffer_backend::DmabufBufferBackend"
+         base_class_type="rosidl::BufferBackend">
+    <description>Dmabuf backend for the Linux dmabuf memory domain.</description>
+  </class>
+</library>
