@@ -11,6 +11,8 @@ find_package(rosidl_buffer REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/dmabuf_buffer.cpp
+  src/dmabuf_ref_table.cpp
+  src/dmabuf_manager.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PUBLIC

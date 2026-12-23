@@ -3,7 +3,7 @@
 <package format="3">
   <name>dmabuf_buffer</name>
   <version>0.1.0</version>
-  <description>Linux DMA-BUF based rosidl::Buffer implemetation.</description>
+  <description>Linux DMA-BUF based rosidl::Buffer implementation.</description>
 
   <maintainer email="penwang@qti.qualcomm.com">Peng Wang</maintainer>
   <license>Apache-2.0</license>

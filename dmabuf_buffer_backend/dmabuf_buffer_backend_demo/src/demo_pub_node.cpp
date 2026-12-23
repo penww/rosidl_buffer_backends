@@ -15,7 +15,9 @@
 #include "dmabuf_buffer_backend_demo/demo_pub_node.hpp"
 
 #include "dmabuf_buffer/dmabuf_buffer_impl.hpp"
-#include "dmabuf_buffer/dmabuf_buffer.hpp"
+#include "dmabuf_buffer/dmabuf_manager.hpp"
+
+using dmabuf_buffer_backend::DmabufManager;
 
 namespace dmabuf_buffer_backend_demo {
 
@@ -24,14 +26,14 @@ DemoPubNode::DemoPubNode(const rclcpp::NodeOptions &options)
 
   pub_ = this->create_publisher<dmabuf_buffer_backend_demo_msgs::msg::Demo>("/dma_demo", 10);
 
-  timer_ = this->create_wall_timer(std::chrono::seconds(1), [this](){
+  auto buf = DmabufManager::instance().allocate(64, "/dev/dma_heap/system");
+  buf->set_destroy_callback([logger = get_logger()](auto *){
+    RCLCPP_INFO(logger, "pub release buf");
+  });
+
+  timer_ = this->create_wall_timer(std::chrono::seconds(1), [this, buf](){
 
     auto msg = std::make_unique<dmabuf_buffer_backend_demo_msgs::msg::Demo>();
-
-    auto buf = dmabuf_buffer_backend::DmabufBuffer::alloc(64, "/dev/dma_heap/system");
-    buf->set_destroy_callback([this](auto *){
-      RCLCPP_INFO(get_logger(), "pub release buf");
-    });
 
     auto buffer_impl = std::make_unique<dmabuf_buffer_backend::DmabufBufferImpl<uint8_t>>(buf);
     msg->data = rosidl::Buffer<uint8_t>(std::move(buffer_impl));
@@ -39,9 +41,7 @@ DemoPubNode::DemoPubNode(const rclcpp::NodeOptions &options)
     RCLCPP_INFO(get_logger(), "send a message: %p", static_cast<void *>(msg.get()));
     pub_->publish(std::move(msg));
 
-    // workaround
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
+    DmabufManager::instance().wait_reusable(buf, std::chrono::milliseconds(100));
   });
 }
 

@@ -14,15 +14,12 @@
 
 #include "dmabuf_buffer_backend/dmabuf_buffer_backend.hpp"
 #include "dmabuf_buffer/dmabuf_buffer_impl.hpp"
+#include "dmabuf_buffer/dmabuf_manager.hpp"
 
 #include <rcutils/logging_macros.h>
 
 #include <pluginlib/class_list_macros.hpp>
 
-#include <sys/syscall.h>
-#include <unistd.h>
-
-#include <cerrno>
 #include <cstring>
 
 namespace dmabuf_buffer_backend {
@@ -76,11 +73,22 @@ std::shared_ptr<void> DmabufBufferBackend::create_descriptor_with_endpoint(
     return nullptr;
   }
 
-  auto descriptor = std::make_shared<dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor>();
-  descriptor->set__fd(buffer_impl->get_dmabuf_buffer()->fd());
-  descriptor->set__pid(getpid());
-  descriptor->set__size(buffer_impl->size());
-  return descriptor;
+  DmabufManager::DmabufDescriptor desc;
+  int ret = DmabufManager::instance().share(buffer_impl->get_dmabuf_buffer(), desc);
+  if (ret != 0) {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "share failed: %s", strerror(-ret));
+    return nullptr;
+  }
+
+  auto msg = std::make_shared<dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor>();
+  msg->pid = desc.pid;
+  msg->fd = desc.fd;
+  msg->size = desc.size;
+  msg->meta_fd = desc.meta_fd;
+  msg->inode = desc.inode;
+  msg->ref_index = desc.ref_index;
+  msg->ref_gen = desc.ref_gen;
+  return msg;
 }
 
 /// Create a BufferImpl from descriptor with endpoint awareness.
@@ -100,45 +108,21 @@ DmabufBufferBackend::from_descriptor_with_endpoint(
 
   RCUTILS_LOG_DEBUG_NAMED("dmabuf_buffer_backend", "from_descriptor");
 
-  auto desc = static_cast<const dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor *>(
+  auto msg = static_cast<const dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor *>(
     descriptor);
 
-  long fd = 0;
-  long pidfd = 0;
-  std::unique_ptr<DmabufBufferImpl<uint8_t>> buffer_impl = nullptr;
+  DmabufManager::DmabufDescriptor desc;
+  desc.pid = msg->pid;
+  desc.fd = msg->fd;
+  desc.size = msg->size;
+  desc.meta_fd = msg->meta_fd;
+  desc.inode = msg->inode;
+  desc.ref_index = msg->ref_index;
+  desc.ref_gen = msg->ref_gen;
 
-  // intra process but use_intra_process_comms = false
-  if (desc->pid == getpid()) {
-    buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>(
-      DmabufBuffer::import(desc->fd, desc->size));
-    goto L_RETURN;
-  }
+  auto buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>(
+    DmabufManager::instance().attach(desc));
 
-  pidfd = syscall(SYS_pidfd_open, desc->pid, 0);
-  if (pidfd < 0) {
-    buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>();
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "pidfd_open failed: %s", strerror(errno));
-    goto L_RETURN;
-  }
-
-  // TODO: PTRACE permission check
-  fd = syscall(SYS_pidfd_getfd, pidfd, desc->fd, 0);
-
-  if (fd < 0) {
-    close(pidfd);
-    buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>();
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "pidfd_getfd failed: %s", strerror(errno));
-    goto L_RETURN;
-  }
-
-  buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>(DmabufBuffer::import(fd, desc->size));
-  RCUTILS_LOG_DEBUG_NAMED("dmabuf_buffer_backend", "pid(%d), fd(%d), new_fd(%ld)", 
-    desc->pid, desc->fd, fd);
-
-  close(pidfd);
-  close(fd);
-
-L_RETURN:
   return {buffer_impl.release(), [](void * p) {
     delete static_cast<rosidl::BufferImplBase<uint8_t> *>(p);
   }};

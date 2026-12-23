@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef DMABUF_BUFFER_BACKEND_DEMO__DEMO_PUB_NODE_HPP_
-#define DMABUF_BUFFER_BACKEND_DEMO__DEMO_PUB_NODE_HPP_
+#ifndef DMABUF_BUFFER_BACKEND_DEMO__DEMO_SUB_NODE_HPP_
+#define DMABUF_BUFFER_BACKEND_DEMO__DEMO_SUB_NODE_HPP_
 
 #include "rclcpp/rclcpp.hpp"
 #include "dmabuf_buffer_backend_demo_msgs/msg/demo.hpp"
@@ -30,4 +30,4 @@ private:
 
 } // namespace dmabuf_buffer_backend_demo
 
-#endif // DMABUF_BUFFER_BACKEND_DEMO__DEMO_PUB_NODE_HPP_
+#endif // DMABUF_BUFFER_BACKEND_DEMO__DEMO_SUB_NODE_HPP_
