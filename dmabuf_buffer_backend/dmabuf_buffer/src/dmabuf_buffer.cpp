@@ -32,7 +32,15 @@
 namespace dmabuf_buffer_backend {
 
 DmabufBuffer::DmabufBuffer(int fd, size_t size)
-: fd_(fd), size_(size) {}
+: fd_(fd), size_(size)
+{
+  struct stat st;
+  if (fstat(fd_, &st) == 0) {
+    inode_ = static_cast<uint64_t>(st.st_ino);
+  } else {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "fstat failed, fd: %d, %s", fd_, strerror(errno));
+  }
+}
 
 DmabufBuffer::~DmabufBuffer()
 {
@@ -68,9 +76,9 @@ std::shared_ptr<DmabufBuffer> DmabufBuffer::alloc(size_t size, const std::string
   return std::shared_ptr<DmabufBuffer>(new DmabufBuffer(heap_data.fd, heap_data.len));
 }
 
-std::shared_ptr<DmabufBuffer> DmabufBuffer::import(int fd, size_t size) {
+std::shared_ptr<DmabufBuffer> DmabufBuffer::from_fd(int fd, size_t size) {
   if (fd < 0 || size == 0) {
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "import failed, fd: %d, size: %zu", fd, size);
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer", "from_fd failed, fd: %d, size: %zu", fd, size);
     return nullptr;
   }
 

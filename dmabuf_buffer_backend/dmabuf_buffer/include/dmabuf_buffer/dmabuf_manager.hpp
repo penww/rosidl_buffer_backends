@@ -16,72 +16,52 @@
 #define DMABUF_BUFFER__DMABUF_MANAGER_HPP_
 
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <unordered_map>
 
 #include "dmabuf_buffer/dmabuf_buffer.hpp"
-#include "dmabuf_buffer/dmabuf_ref_table.hpp"
+#include "dmabuf_buffer/dmabuf_descriptor.hpp"
 
 namespace dmabuf_buffer_backend
 {
 
+class DmabufExporter;
+class DmabufImporter;
+
+/// Allocates dmabufs, exports them as a producer and imports them as a consumer.
 class DmabufManager
 {
-private:
-  DmabufManager() = default;
-
 public:
-  struct DmabufDescriptor
-  {
-    int32_t pid{0};
-    int32_t fd{-1};
-    uint64_t size{0};
-    int32_t meta_fd{-1};
-    uint64_t inode{0};
-    uint32_t ref_index{0};
-    uint16_t ref_gen{0};
-  };
-
   static DmabufManager & instance();
 
   ~DmabufManager();
 
   DmabufManager(const DmabufManager &) = delete;
   DmabufManager & operator=(const DmabufManager &) = delete;
-  DmabufManager(DmabufManager &&) = delete;
-  DmabufManager & operator=(DmabufManager &&) = delete;
 
   std::shared_ptr<DmabufBuffer> allocate(
     size_t size, const std::string & heap = "/dev/dma_heap/system");
 
-  /// Reserve a ref for one descriptor and fill desc.
-  int share(const std::shared_ptr<DmabufBuffer> & buf, DmabufDescriptor & desc);
-  /// Attach to a received descriptor.
-  std::shared_ptr<DmabufBuffer> attach(const DmabufDescriptor & desc);
+  /// Producer: describe buf in desc so that one consumer can import it. Call it once
+  /// for each consumer. A desc that is not imported within 1s becomes invalid.
+  /// Returns 0 or -errno, -ENOSPC when buf is shared with too many consumers at once.
+  int export_buffer(const std::shared_ptr<DmabufBuffer> & buf, DmabufDescriptor & desc);
 
+  /// Consumer: get the buffer described by desc, or nullptr on failure. Release the
+  /// returned buffer when done, the producer cannot reuse it until then.
+  std::shared_ptr<DmabufBuffer> import_buffer(const DmabufDescriptor & desc);
+
+  /// Producer: true when no consumer uses buf anymore, so it can be written again
   bool reusable(const std::shared_ptr<DmabufBuffer> & buf);
+
   bool wait_reusable(const std::shared_ptr<DmabufBuffer> & buf, std::chrono::milliseconds timeout);
 
 private:
-  using RefTableMap =
-    std::unordered_map<std::shared_ptr<DmabufBuffer>, std::shared_ptr<DmabufRefTable>>;
+  DmabufManager();
 
-  std::shared_ptr<DmabufRefTable> get_ref_table(const std::shared_ptr<DmabufBuffer> & buf) const;
-
-  void cleanup_loop();
-
-  RefTableMap ref_tables_;
-  mutable std::mutex mutex_;
-  std::condition_variable cv_;
-
-  std::thread cleanup_thread_;
-  bool thread_running_{false};
+  std::unique_ptr<DmabufExporter> exporter_;
+  std::unique_ptr<DmabufImporter> importer_;
 };
 
 }  // namespace dmabuf_buffer_backend

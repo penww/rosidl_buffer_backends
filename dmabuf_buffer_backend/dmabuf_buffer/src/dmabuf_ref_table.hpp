@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef DMABUF_BUFFER__DMABUF_REF_TABLE_HPP_
-#define DMABUF_BUFFER__DMABUF_REF_TABLE_HPP_
+#ifndef DMABUF_REF_TABLE_HPP_
+#define DMABUF_REF_TABLE_HPP_
 
 #include <sys/types.h>
 
@@ -49,18 +49,18 @@ enum class RefState : uint16_t
 /// One row of the ref table, changed only by a 64 bit CAS
 struct alignas(8) RefEntry
 {
-  uint32_t pid{0};
+  uint32_t consumer_id{0};
   RefState state{RefState::kFree};
   uint16_t gen{0};
 };
 
 constexpr bool operator==(const RefEntry & a, const RefEntry & b)
 {
-  return a.pid == b.pid && a.state == b.state && a.gen == b.gen;
+  return a.consumer_id == b.consumer_id && a.state == b.state && a.gen == b.gen;
 }
 
 /// Shared memory of one dmabuf's ref table, in a sealed memfd created by
-/// DmabufRefTable and mapped by every consumer through meta_fd.
+/// DmabufRefTable and mapped by every consumer through ref_fd.
 /// It is a 64 byte header followed by the rows, refs[].
 ///
 ///   +--------+---------------+----------------------------------------+
@@ -79,15 +79,15 @@ constexpr bool operator==(const RefEntry & a, const RefEntry & b)
 ///
 /// Example rows, each one a RefEntry:
 ///
-///             +------+----------+-----+
-///             | pid  | state    | gen |
-///             +------+----------+-----+
-///   refs[0]   | 1234 | ACQUIRED |   5 |  consumer 1234 holds it
-///   refs[1]   |    0 | RESERVED |   3 |  handed out, not acquired yet
-///   refs[2]   | 1240 | FREE     |   7 |  released by 1240
-///   ...       | ...  | ...      | ... |
-///   refs[63]  |    0 | FREE     |   0 |  never used
-///             +------+----------+-----+
+///             +-------------+----------+-----+
+///             | consumer_id | state    | gen |
+///             +-------------+----------+-----+
+///   refs[0]   |           3 | ACQUIRED |   5 |  consumer 3 holds it
+///   refs[1]   |           0 | RESERVED |   3 |  handed out, not acquired yet
+///   refs[2]   |           4 | FREE     |   7 |  released by consumer 4
+///   ...       | ...         | ...      | ... |
+///   refs[63]  |           0 | FREE     |   0 |  never used
+///             +-------------+----------+-----+
 ///
 /// A ref is named by {index, gen}. The buffer is reusable when use_bitmap == 0.
 struct alignas(64) DmabufRefBlock
@@ -107,12 +107,22 @@ struct alignas(64) DmabufRefBlock
   std::atomic<RefEntry> refs[kDmabufMaxRefs];
 };
 
-/// Ref table of one dmabuf, stored as a DmabufRefBlock. Thread safe.
-/// The producer creates it, consumers open it through meta_fd.
+/// A consumer_id names one consumer of one table. The producer numbers them and never
+/// reuses one. 0 is nobody and 1 is any consumer in the producer's own process,
+/// which is always alive. Consumer c >= 2 is alive while some open file description
+/// of the memfd holds an OFD lock on byte kDmabufConsumerLockBase + c. The byte is
+/// past the end of the file, nothing is stored there. The kernel drops the lock when
+/// the consumer dies, whatever the reason.
+constexpr uint32_t kDmabufLocalConsumer = 1;
+constexpr off_t kDmabufConsumerLockBase = sizeof(DmabufRefBlock);
+
+/// Tracks the refs of one dmabuf in a shared DmabufRefBlock. The producer creates it,
+/// each consumer opens it from ref_fd. Thread safe.
 class DmabufRefTable
 {
 private:
-  DmabufRefTable(int memfd, DmabufRefBlock * block, uint64_t inode);
+  DmabufRefTable(
+    int memfd, DmabufRefBlock * block, uint64_t inode, std::chrono::milliseconds acquire_timeout);
 
 public:
   DmabufRefTable() = default;
@@ -123,40 +133,54 @@ public:
   DmabufRefTable(DmabufRefTable &&) = delete;
   DmabufRefTable & operator=(DmabufRefTable &&) = delete;
 
-  static std::shared_ptr<DmabufRefTable> create(uint64_t inode);
-  static std::shared_ptr<DmabufRefTable> open(int meta_fd, uint64_t inode);
+  /// Producer: a ref not acquired within acquire_timeout is freed by clean().
+  static std::shared_ptr<DmabufRefTable> create(
+    uint64_t inode, std::chrono::milliseconds acquire_timeout);
+
+  /// Map the table behind ref_fd. The table keeps its own dup of ref_fd.
+  static std::shared_ptr<DmabufRefTable> open(int ref_fd, uint64_t inode);
+
+  /// Producer: reopen the memfd as a new open file description, one per consumer, so
+  /// that the lock of a consumer is not shared with anyone else. Returns -errno on
+  /// failure, the caller owns the fd.
+  int reopen_ofd() const;
+
+  /// Consumer: keep consumer_id alive for the producer until the table is destroyed,
+  /// by an OFD lock on its byte.
+  bool mark_alive(uint32_t consumer_id);
 
   /// Producer: reserve a row for one new ref.
   int reserve(uint32_t & index, uint16_t & gen);
 
   /// Consumer: RESERVED -> ACQUIRED.
-  bool acquire(uint32_t index, uint16_t gen);
+  bool acquire(uint32_t index, uint16_t gen, uint32_t consumer_id);
 
   /// Consumer: ACQUIRED -> FREE.
-  void release(uint32_t index, uint16_t gen);
+  void release(uint32_t index, uint16_t gen, uint32_t consumer_id);
 
-  /// Producer: free rows not acquired within acquire_timeout,
-  /// or held by a dead process.
-  size_t clean(std::chrono::milliseconds acquire_timeout);
+  /// Producer: free rows not acquired in time, or whose consumer died.
+  size_t clean();
 
   size_t count(RefState state) const;
 
   bool reusable() const;
   bool wait_reusable(std::chrono::milliseconds timeout) const;
 
-  int meta_fd() const {return memfd_;}
   uint64_t inode() const {return inode_;}
 
 private:
+  bool consumer_alive(uint32_t consumer_id) const;
+
   int memfd_{-1};
   DmabufRefBlock * block_{nullptr};
   uint64_t inode_{0};
+  std::chrono::milliseconds acquire_timeout_{0};
 
   mutable std::mutex mutex_;
-  uint32_t cursor_{0};
+  uint32_t next_reserve_index_{0};
   std::array<std::chrono::steady_clock::time_point, kDmabufMaxRefs> reserved_at_{};
 };
 
 }  // namespace dmabuf_buffer_backend
 
-#endif  // DMABUF_BUFFER__DMABUF_REF_TABLE_HPP_
+#endif  // DMABUF_REF_TABLE_HPP_

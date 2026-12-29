@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "dmabuf_buffer/dmabuf_ref_table.hpp"
+#include "dmabuf_ref_table.hpp"
 
 #include <fcntl.h>
 #include <linux/futex.h>
-#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -24,6 +23,7 @@
 
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <new>
@@ -74,18 +74,11 @@ void notify_change(DmabufRefBlock * block)
   }
 }
 
-bool process_alive(uint32_t pid)
-{
-  if (pid == 0) {
-    return false;
-  }
-  return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
-}
-
 }  // namespace
 
-DmabufRefTable::DmabufRefTable(int memfd, DmabufRefBlock * block, uint64_t inode)
-: memfd_(memfd), block_(block), inode_(inode) {}
+DmabufRefTable::DmabufRefTable(
+  int memfd, DmabufRefBlock * block, uint64_t inode, std::chrono::milliseconds acquire_timeout)
+: memfd_(memfd), block_(block), inode_(inode), acquire_timeout_(acquire_timeout) {}
 
 DmabufRefTable::~DmabufRefTable()
 {
@@ -95,7 +88,8 @@ DmabufRefTable::~DmabufRefTable()
   }
 }
 
-std::shared_ptr<DmabufRefTable> DmabufRefTable::create(uint64_t inode)
+std::shared_ptr<DmabufRefTable> DmabufRefTable::create(
+  uint64_t inode, std::chrono::milliseconds acquire_timeout)
 {
   int fd = memfd_create("dmabuf-ref", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (fd < 0) {
@@ -124,28 +118,29 @@ std::shared_ptr<DmabufRefTable> DmabufRefTable::create(uint64_t inode)
   block->ref_count = kDmabufMaxRefs;
   block->inode = inode;
 
-  return std::shared_ptr<DmabufRefTable>(new DmabufRefTable(fd, block, inode));
+  return std::shared_ptr<DmabufRefTable>(
+    new DmabufRefTable(fd, block, inode, acquire_timeout));
 }
 
-std::shared_ptr<DmabufRefTable> DmabufRefTable::open(int meta_fd, uint64_t inode)
+std::shared_ptr<DmabufRefTable> DmabufRefTable::open(int ref_fd, uint64_t inode)
 {
   struct stat st;
-  if (meta_fd < 0 || fstat(meta_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+  if (ref_fd < 0 || fstat(ref_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
     st.st_size < static_cast<off_t>(sizeof(DmabufRefBlock)))
   {
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open rejected, meta_fd is not a ref table");
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open rejected, ref_fd is not a ref table");
     return nullptr;
   }
 
   // The shrink seal keeps the mapping from raising SIGBUS
-  int seals = fcntl(meta_fd, F_GET_SEALS);
+  int seals = fcntl(ref_fd, F_GET_SEALS);
   if (seals < 0 || (seals & kRequiredSeals) != kRequiredSeals) {
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open rejected, meta_fd is not sealed");
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open rejected, ref_fd is not sealed");
     return nullptr;
   }
 
   void * addr = mmap(
-    nullptr, sizeof(DmabufRefBlock), PROT_READ | PROT_WRITE, MAP_SHARED, meta_fd, 0);
+    nullptr, sizeof(DmabufRefBlock), PROT_READ | PROT_WRITE, MAP_SHARED, ref_fd, 0);
   if (addr == MAP_FAILED) {
     RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open mmap failed: %s", strerror(errno));
     return nullptr;
@@ -170,7 +165,50 @@ std::shared_ptr<DmabufRefTable> DmabufRefTable::open(int meta_fd, uint64_t inode
     return nullptr;
   }
 
-  return std::shared_ptr<DmabufRefTable>(new DmabufRefTable(-1, block, inode));
+  // Keep the fd, the consumer lock lives on its open file description
+  int fd = fcntl(ref_fd, F_DUPFD_CLOEXEC, 0);
+  if (fd < 0) {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "open dup failed: %s", strerror(errno));
+    munmap(addr, sizeof(DmabufRefBlock));
+    return nullptr;
+  }
+
+  // A consumer never calls clean(), so it has no acquire timeout
+  return std::shared_ptr<DmabufRefTable>(
+    new DmabufRefTable(fd, block, inode, std::chrono::milliseconds(0)));
+}
+
+int DmabufRefTable::reopen_ofd() const
+{
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/self/fd/%d", memfd_);
+  int fd = ::open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    int err = errno;
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_ref_table", "reopen memfd failed: %s", strerror(err));
+    return -err;
+  }
+  return fd;
+}
+
+bool DmabufRefTable::mark_alive(uint32_t consumer_id)
+{
+  if (consumer_id <= kDmabufLocalConsumer) {
+    return false;
+  }
+
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = kDmabufConsumerLockBase + consumer_id;
+  fl.l_len = 1;
+  if (fcntl(memfd_, F_OFD_SETLK, &fl) != 0) {
+    RCUTILS_LOG_ERROR_NAMED(
+      "dmabuf_ref_table", "mark consumer %u alive failed: %s", consumer_id, strerror(errno));
+    return false;
+  }
+  return true;
 }
 
 int DmabufRefTable::reserve(uint32_t & out_index, uint16_t & out_gen)
@@ -184,12 +222,12 @@ int DmabufRefTable::reserve(uint32_t & out_index, uint16_t & out_gen)
 
   uint32_t index = 0;
   for (uint32_t i = 0; i < kDmabufMaxRefs; ++i) {
-    index = (cursor_ + i) % kDmabufMaxRefs;
+    index = (next_reserve_index_ + i) % kDmabufMaxRefs;
     if ((in_use & (1ULL << index)) == 0) {
       break;
     }
   }
-  cursor_ = (index + 1) % kDmabufMaxRefs;
+  next_reserve_index_ = (index + 1) % kDmabufMaxRefs;
 
   block_->use_bitmap.fetch_or(1ULL << index);
   uint16_t gen = next_gen(block_->refs[index].load().gen);
@@ -201,16 +239,17 @@ int DmabufRefTable::reserve(uint32_t & out_index, uint16_t & out_gen)
   return 0;
 }
 
-bool DmabufRefTable::acquire(uint32_t index, uint16_t gen)
+bool DmabufRefTable::acquire(uint32_t index, uint16_t gen, uint32_t consumer_id)
 {
-  if (index >= kDmabufMaxRefs || gen == 0) {
+  if (index >= kDmabufMaxRefs || gen == 0 || consumer_id == 0) {
     RCUTILS_LOG_ERROR_NAMED(
-      "dmabuf_ref_table", "acquire rejected, index: %u, gen: %u", index, gen);
+      "dmabuf_ref_table", "acquire rejected, index: %u, gen: %u, consumer: %u", index, gen,
+      consumer_id);
     return false;
   }
 
   RefEntry expected{0, RefState::kReserved, gen};
-  RefEntry acquired{static_cast<uint32_t>(getpid()), RefState::kAcquired, gen};
+  RefEntry acquired{consumer_id, RefState::kAcquired, gen};
   if (!block_->refs[index].compare_exchange_strong(expected, acquired)) {
     RCUTILS_LOG_ERROR_NAMED(
       "dmabuf_ref_table", "acquire rejected, ref %u gen %u is not reserved", index, gen);
@@ -219,23 +258,22 @@ bool DmabufRefTable::acquire(uint32_t index, uint16_t gen)
   return true;
 }
 
-void DmabufRefTable::release(uint32_t index, uint16_t gen)
+void DmabufRefTable::release(uint32_t index, uint16_t gen, uint32_t consumer_id)
 {
   if (index >= kDmabufMaxRefs) {
     return;
   }
 
-  // Keep our pid in the FREE row, see clean()
-  uint32_t pid = static_cast<uint32_t>(getpid());
-  RefEntry expected{pid, RefState::kAcquired, gen};
-  RefEntry freed{pid, RefState::kFree, gen};
+  // Keep the consumer_id in the FREE row, see clean()
+  RefEntry expected{consumer_id, RefState::kAcquired, gen};
+  RefEntry freed{consumer_id, RefState::kFree, gen};
   if (block_->refs[index].compare_exchange_strong(expected, freed)) {
     block_->use_bitmap.fetch_and(~(1ULL << index));
     notify_change(block_);
   }
 }
 
-size_t DmabufRefTable::clean(std::chrono::milliseconds acquire_timeout)
+size_t DmabufRefTable::clean()
 {
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -260,7 +298,7 @@ size_t DmabufRefTable::clean(std::chrono::milliseconds acquire_timeout)
     RefEntry entry = block_->refs[index].load();
     switch (entry.state) {
       case RefState::kReserved:
-        if (now - reserved_at_[index] >= acquire_timeout && free_entry(index, entry)) {
+        if (now - reserved_at_[index] >= acquire_timeout_ && free_entry(index, entry)) {
           RCUTILS_LOG_DEBUG_NAMED(
             "dmabuf_ref_table", "clean expired ref (not acquired in time), inode: %lu, index: %u, gen: %u",
             static_cast<unsigned long>(inode_), index, entry.gen);
@@ -268,16 +306,16 @@ size_t DmabufRefTable::clean(std::chrono::milliseconds acquire_timeout)
         }
         break;
       case RefState::kAcquired:
-        if (!process_alive(entry.pid) && free_entry(index, entry)) {
+        if (!consumer_alive(entry.consumer_id) && free_entry(index, entry)) {
           RCUTILS_LOG_WARN_NAMED(
-            "dmabuf_ref_table", "clean expired ref (consumer pid %u died), inode: %lu, index: %u",
-            entry.pid, static_cast<unsigned long>(inode_), index);
+            "dmabuf_ref_table", "clean expired ref (consumer %u died), inode: %lu, index: %u",
+            entry.consumer_id, static_cast<unsigned long>(inode_), index);
           ++freed;
         }
         break;
       default:
         // FREE but bit set: the consumer died inside release()
-        if (!process_alive(entry.pid) && block_->refs[index].load() == entry) {
+        if (!consumer_alive(entry.consumer_id) && block_->refs[index].load() == entry) {
           block_->use_bitmap.fetch_and(~(1ULL << index));
           ++freed;
         }
@@ -341,6 +379,29 @@ bool DmabufRefTable::wait_reusable(std::chrono::milliseconds timeout) const
 
   block_->wake_waiters.fetch_sub(1);
   return ok;
+}
+
+bool DmabufRefTable::consumer_alive(uint32_t consumer_id) const
+{
+  if (consumer_id == kDmabufLocalConsumer) {
+    return true;
+  }
+  if (consumer_id == 0) {
+    return false;
+  }
+
+  // Ask whether another open file description locks the byte of consumer_id
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = kDmabufConsumerLockBase + consumer_id;
+  fl.l_len = 1;
+  if (fcntl(memfd_, F_OFD_GETLK, &fl) != 0) {
+    // Unknown, so do not free the ref
+    return true;
+  }
+  return fl.l_type != F_UNLCK;
 }
 
 }  // namespace dmabuf_buffer_backend

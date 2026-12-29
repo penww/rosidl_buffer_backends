@@ -20,6 +20,7 @@
 #include "rosidl_buffer/buffer_impl_base.hpp"
 #include "rosidl_buffer/cpu_buffer_impl.hpp"
 #include "dmabuf_buffer/dmabuf_buffer.hpp"
+#include "dmabuf_buffer/dmabuf_manager.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -81,8 +82,8 @@ public:
       return std::make_unique<DmabufBufferImpl<T>>();
     }
 
-    // TODO: dma heap name hardcode
-    auto clone_buf = DmabufBuffer::alloc(dmabuf_buffer_->size(), "/dev/dma_heap/system");
+    // TODO: allocate from the heap of the source buffer
+    auto clone_buf = DmabufManager::instance().allocate(dmabuf_buffer_->size());
     if (!clone_buf) {
       RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "alloc new dmabuf failed");
       return std::make_unique<DmabufBufferImpl<T>>();

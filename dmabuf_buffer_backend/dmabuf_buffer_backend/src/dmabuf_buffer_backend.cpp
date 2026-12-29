@@ -73,19 +73,17 @@ std::shared_ptr<void> DmabufBufferBackend::create_descriptor_with_endpoint(
     return nullptr;
   }
 
-  DmabufManager::DmabufDescriptor desc;
-  int ret = DmabufManager::instance().share(buffer_impl->get_dmabuf_buffer(), desc);
+  DmabufDescriptor desc;
+  int ret = DmabufManager::instance().export_buffer(buffer_impl->get_dmabuf_buffer(), desc);
   if (ret != 0) {
-    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "share failed: %s", strerror(-ret));
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "export_buffer failed: %s", strerror(-ret));
     return nullptr;
   }
 
   auto msg = std::make_shared<dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor>();
-  msg->pid = desc.pid;
-  msg->fd = desc.fd;
-  msg->size = desc.size;
-  msg->meta_fd = desc.meta_fd;
   msg->inode = desc.inode;
+  msg->size = desc.size;
+  msg->socket_name = desc.socket_name;
   msg->ref_index = desc.ref_index;
   msg->ref_gen = desc.ref_gen;
   return msg;
@@ -108,24 +106,34 @@ DmabufBufferBackend::from_descriptor_with_endpoint(
 
   RCUTILS_LOG_DEBUG_NAMED("dmabuf_buffer_backend", "from_descriptor");
 
+  auto deleter = [](void * p) {
+      delete static_cast<rosidl::BufferImplBase<uint8_t> *>(p);
+    };
+
+  // rosidl::Buffer rejects a null impl, so a failed import gives an empty buffer
   auto msg = static_cast<const dmabuf_buffer_backend_msgs::msg::DmabufBufferDescriptor *>(
     descriptor);
+  if (msg == nullptr) {
+    RCUTILS_LOG_ERROR_NAMED("dmabuf_buffer_backend", "from_descriptor: descriptor is null");
+    return {new DmabufBufferImpl<uint8_t>(), deleter};
+  }
 
-  DmabufManager::DmabufDescriptor desc;
-  desc.pid = msg->pid;
-  desc.fd = msg->fd;
-  desc.size = msg->size;
-  desc.meta_fd = msg->meta_fd;
+  DmabufDescriptor desc;
   desc.inode = msg->inode;
+  desc.size = msg->size;
+  desc.socket_name = msg->socket_name;
   desc.ref_index = msg->ref_index;
   desc.ref_gen = msg->ref_gen;
 
-  auto buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>(
-    DmabufManager::instance().attach(desc));
+  auto buf = DmabufManager::instance().import_buffer(desc);
+  if (buf == nullptr) {
+    RCUTILS_LOG_WARN_NAMED(
+      "dmabuf_buffer_backend", "import_buffer failed, inode: %lu, from: %s, the buffer is empty",
+      static_cast<unsigned long>(desc.inode), desc.socket_name.c_str());
+  }
 
-  return {buffer_impl.release(), [](void * p) {
-    delete static_cast<rosidl::BufferImplBase<uint8_t> *>(p);
-  }};
+  auto buffer_impl = std::make_unique<DmabufBufferImpl<uint8_t>>(std::move(buf));
+  return {buffer_impl.release(), deleter};
 }
 
 } // namespace dmabuf_buffer_backend

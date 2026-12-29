@@ -37,8 +37,8 @@ public:
   /// Allocate a new dmabuf from heap_name
   static std::shared_ptr<DmabufBuffer> alloc(size_t size, const std::string &heap_name);
 
-  /// Import an existing dmabuf fd by dup()
-  static std::shared_ptr<DmabufBuffer> import(int fd, size_t size);
+  /// Wrap a dup() of an existing dmabuf fd
+  static std::shared_ptr<DmabufBuffer> from_fd(int fd, size_t size);
 
   /// Copy n bytes from the dmabuf into dst address
   bool read(void *dst, size_t n) const;
@@ -47,21 +47,19 @@ public:
   /// Copy the whole content into dst dmabuf
   bool copy(DmabufBuffer &dst) const;
 
-  /// Map the whole buffer with prot (PROT_*), start a CPU access of direction
-  /// sync_rw (DMA_BUF_SYNC_READ/WRITE/RW), call fn(addr, size) with the mapped
-  /// address and the buffer size, then end the access and unmap.
-  /// fn is not called if map or sync start fails. addr is only valid inside fn
-  /// and must not be stored. Use addr + offset for partial access.
+  /// CPU access with dma-buf synchronization
   bool cpu_access(int prot, uint64_t sync_rw, const std::function<void(void *, size_t)> &fn) const;
 
   void set_destroy_callback(std::function<void(DmabufBuffer *)> cb);
 
   int fd() const { return fd_; }
   size_t size() const { return size_; }
+  uint64_t inode() const { return inode_; }
 
 private:
   int fd_{-1};
   size_t size_{0};
+  uint64_t inode_{0};
   std::function<void(DmabufBuffer *)> destroy_callback_{nullptr};
 };
 
